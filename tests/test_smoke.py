@@ -27,4 +27,4 @@ def test_skeleton_modules_import() -> None:
         "metakiln.cli",
     )
     for name in modules:
-        importlib.import_module(name)
+        _ = importlib.import_module(name)

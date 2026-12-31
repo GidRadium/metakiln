@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, override
 
 import pytest
 
@@ -18,31 +18,36 @@ from metakiln.tools.tool_config import ToolConfig
 
 @dataclass
 class LeafConfig(ToolConfig):
-    NAME = "leaf"
+    NAME: ClassVar[str] = "leaf"
 
 
 @dataclass
 class OtherLeafConfig(ToolConfig):
-    NAME = "other"
+    NAME: ClassVar[str] = "other"
 
 
 @dataclass
 class RootConfig(ToolConfig):
-    NAME = "root"
+    NAME: ClassVar[str] = "root"
 
     leaf: LeafConfig = field(default_factory=LeafConfig)
     other: OtherLeafConfig = field(default_factory=OtherLeafConfig)
 
 
 class LeafTool(Tool[LeafConfig]):
-    name = "leaf"
+    name: ClassVar[str] = "leaf"
+
+    closed: int
+    fail_check: bool
+    seen_network: bool | None
 
     def __init__(self, config: LeafConfig) -> None:
         super().__init__(config)
         self.closed = 0
         self.fail_check = False
-        self.seen_network: bool | None = None
+        self.seen_network = None
 
+    @override
     def check(self, *, check_network: bool = False) -> list[DoctorResult]:
         self.seen_network = check_network
         if self.fail_check:
@@ -57,13 +62,15 @@ class LeafTool(Tool[LeafConfig]):
             )
         ]
 
+    @override
     def close(self) -> None:
         self.closed += 1
 
 
 class OtherLeafTool(Tool[OtherLeafConfig]):
-    name = "other"
+    name: ClassVar[str] = "other"
 
+    @override
     def check(self, *, check_network: bool = False) -> list[DoctorResult]:
         return [
             DoctorResult(
@@ -76,7 +83,10 @@ class OtherLeafTool(Tool[OtherLeafConfig]):
 
 
 class RootTool(Tool[RootConfig]):
-    name = "root"
+    name: ClassVar[str] = "root"
+
+    closed: int
+    children_error: bool
 
     def __init__(self, config: RootConfig) -> None:
         super().__init__(config)
@@ -97,11 +107,24 @@ class RootTool(Tool[RootConfig]):
             self._other = OtherLeafTool(self.config.other)
         return self._other
 
-    def children(self) -> Iterable[Tool[Any]]:
+    @property
+    def leaf_initialized(self) -> bool:
+        return self._leaf is not None
+
+    @property
+    def other_initialized(self) -> bool:
+        return self._other is not None
+
+    def install_leaf(self, leaf: LeafTool) -> None:
+        self._leaf = leaf
+
+    @override
+    def children(self) -> Iterable[Tool[Any]]:  # pyright: ignore[reportExplicitAny]
         if self.children_error:
             raise RuntimeError("children failed")
         return (self.leaf, self.other)
 
+    @override
     def close(self) -> None:
         if self._leaf is not None:
             self._leaf.close()
@@ -111,31 +134,36 @@ class RootTool(Tool[RootConfig]):
 
 
 class BadNameTool(Tool[LeafConfig]):
-    name = "wrong"
+    name: ClassVar[str] = "wrong"
 
 
 class NoNameTool(Tool[LeafConfig]):
-    name = ""
+    name: ClassVar[str] = ""
+
+
+class BareTool(Tool[LeafConfig]):
+    name: ClassVar[str] = "leaf"
 
 
 def test_constructor_checks_config_type_and_name() -> None:
     config = LeafConfig()
+    bad_config: object = "not-a-config"
     with pytest.raises(ToolContractError):
-        LeafTool("not-a-config")  # type: ignore[arg-type]
+        _ = LeafTool(bad_config)  # pyright: ignore[reportArgumentType]
     with pytest.raises(ToolContractError):
-        BadNameTool(config)
+        _ = BadNameTool(config)
     with pytest.raises(ToolContractError):
-        NoNameTool(config)
+        _ = NoNameTool(config)
 
 
 def test_children_are_lazy() -> None:
     root = RootTool(RootConfig())
-    assert root._leaf is None
-    assert root._other is None
+    assert not root.leaf_initialized
+    assert not root.other_initialized
     leaf = root.leaf
     assert isinstance(leaf, LeafTool)
     assert root.leaf is leaf
-    assert root._other is None
+    assert not root.other_initialized
 
 
 def test_doctor_recurses_and_passes_network_flag(tmp_path: Path) -> None:
@@ -176,11 +204,12 @@ def test_doctor_converts_children_error() -> None:
 
 def test_doctor_continues_when_child_doctor_raises(tmp_path: Path) -> None:
     class BrokenDoctorLeaf(LeafTool):
+        @override
         def doctor(self, *, check_network: bool = False) -> list[DoctorResult]:
             raise RuntimeError("boom")
 
     root = RootTool(RootConfig.load_from_dir(tmp_path))
-    root._leaf = BrokenDoctorLeaf(root.config.leaf)
+    root.install_leaf(BrokenDoctorLeaf(root.config.leaf))
     results = root.doctor()
     assert len(results) == 2
     assert results[0].tool == "root.leaf"
@@ -193,19 +222,19 @@ def test_close_and_context_manager() -> None:
     config = RootConfig()
     root = RootTool(config)
     # Base close does not touch children until they are initialized.
-    root.leaf
-    assert root._other is None
+    _ = root.leaf
+    assert not root.other_initialized
     with root as same:
         assert same is root
     assert root.closed == 1
     assert root.leaf.closed == 1
-    assert root._other is None
+    assert not root.other_initialized
     root.close()
     assert root.closed == 2
 
 
 def test_base_tool_has_offline_empty_doctor() -> None:
-    leaf = LeafTool(LeafConfig())
-    assert leaf.config.path == "leaf"
-    assert leaf.children() == ()
-    assert Tool.check(leaf, check_network=True) == []
+    tool = BareTool(LeafConfig())
+    assert tool.config.path == "leaf"
+    assert tool.children() == ()
+    assert tool.check(check_network=True) == []

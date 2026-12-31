@@ -4,10 +4,12 @@ import copy
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import ClassVar, override
 
 import pytest
 
 from metakiln.tools.tool_config import (
+    UNSET,
     ConfigFileError,
     ConfigNotLoaded,
     ConfigParseError,
@@ -15,7 +17,6 @@ from metakiln.tools.tool_config import (
     ConfigReadOnly,
     ConfigValueError,
     ToolConfig,
-    UNSET,
 )
 
 
@@ -26,7 +27,7 @@ class Mode(StrEnum):
 
 @dataclass
 class YouTubeConfig(ToolConfig):
-    NAME = "youtube"
+    NAME: ClassVar[str] = "youtube"
 
     cookies_file: Path | None = field(default=None, metadata={"inherit": True})
     proxy: tuple[str, ...] = field(default=(), metadata={"inherit": True})
@@ -35,6 +36,7 @@ class YouTubeConfig(ToolConfig):
     retries: int = field(default=3, metadata={"inherit": True})
     mode: Mode = Mode.FAST
 
+    @override
     def validate_self(self) -> None:
         if self.retries < 0:
             raise ConfigValueError("retries must be >= 0")
@@ -42,7 +44,7 @@ class YouTubeConfig(ToolConfig):
 
 @dataclass
 class YtDlpConfig(ToolConfig):
-    NAME = "ytdlp"
+    NAME: ClassVar[str] = "ytdlp"
 
     cookies_file: Path | None = field(default=None, metadata={"inherit": True})
     proxy: tuple[str, ...] = field(default=(), metadata={"inherit": True})
@@ -51,7 +53,7 @@ class YtDlpConfig(ToolConfig):
 
 @dataclass
 class AcquireConfig(ToolConfig):
-    NAME = "acquire"
+    NAME: ClassVar[str] = "acquire"
 
     staging_dir: Path = Path("/tmp/metakiln-staging")
     proxy: tuple[str, ...] = field(default=(), metadata={"inherit": True})
@@ -61,7 +63,7 @@ class AcquireConfig(ToolConfig):
 
 @dataclass
 class SearchConfig(ToolConfig):
-    NAME = "search"
+    NAME: ClassVar[str] = "search"
 
     limit: int = 10
     proxy: tuple[str, ...] = field(default=(), metadata={"inherit": True})
@@ -70,14 +72,14 @@ class SearchConfig(ToolConfig):
 
 @dataclass
 class AnalyzeConfig(ToolConfig):
-    NAME = "analyze"
+    NAME: ClassVar[str] = "analyze"
 
     enabled: bool = True
 
 
 @dataclass
 class MetaKilnConfig(ToolConfig):
-    NAME = "metakiln"
+    NAME: ClassVar[str] = "metakiln"
 
     proxy: tuple[str, ...] = field(default=(), metadata={"inherit": True})
     cookies_file: Path | None = field(default=None, metadata={"inherit": True})
@@ -89,7 +91,7 @@ class MetaKilnConfig(ToolConfig):
 
 def write_file(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    _ = path.write_text(text, encoding="utf-8")
 
 
 def test_load_defaults_without_files(tmp_path: Path) -> None:
@@ -104,11 +106,7 @@ def test_load_defaults_without_files(tmp_path: Path) -> None:
     assert config.acquire.staging_dir == Path("/tmp/metakiln-staging")
     assert config.acquire.youtube.path == "metakiln.acquire.youtube"
     assert config.acquire.youtube.source_path == (
-        tmp_path
-        / "metakiln"
-        / "acquire"
-        / "youtube"
-        / "youtube.toml"
+        tmp_path / "metakiln" / "acquire" / "youtube" / "youtube.toml"
     )
     assert config.warnings == []
     assert not (tmp_path / "metakiln").exists()
@@ -117,9 +115,7 @@ def test_load_defaults_without_files(tmp_path: Path) -> None:
 def test_standalone_loading_and_public_path(tmp_path: Path) -> None:
     write_file(
         tmp_path / "youtube" / "youtube.toml",
-        'proxy = ["http://p1:8080", "http://p2:8080"]\n'
-        "timeout = 15\n"
-        'mode = "slow"\n',
+        'proxy = ["http://p1:8080", "http://p2:8080"]\ntimeout = 15\nmode = "slow"\n',
     )
 
     config = YouTubeConfig.load_from_dir(tmp_path)
@@ -153,7 +149,7 @@ def test_broken_toml_raises_parse_error(tmp_path: Path) -> None:
     write_file(bad_file, "proxy = [\n")
 
     with pytest.raises(ConfigParseError) as exc_info:
-        MetaKilnConfig.load_from_dir(tmp_path)
+        _ = MetaKilnConfig.load_from_dir(tmp_path)
 
     assert exc_info.value.source == bad_file
     assert exc_info.value.path == "metakiln"
@@ -164,7 +160,7 @@ def test_wrong_type_raises_value_error_with_path_and_file(tmp_path: Path) -> Non
     write_file(file, 'limit = "ten"\n')
 
     with pytest.raises(ConfigValueError) as exc_info:
-        MetaKilnConfig.load_from_dir(tmp_path)
+        _ = MetaKilnConfig.load_from_dir(tmp_path)
 
     assert exc_info.value.path == "metakiln.search.limit"
     assert exc_info.value.source == file
@@ -174,7 +170,7 @@ def test_config_file_as_directory_raises_file_error(tmp_path: Path) -> None:
     (tmp_path / "metakiln" / "metakiln.toml").mkdir(parents=True)
 
     with pytest.raises(ConfigFileError):
-        MetaKilnConfig.load_from_dir(tmp_path)
+        _ = MetaKilnConfig.load_from_dir(tmp_path)
 
 
 def test_validate_self_gets_path_and_source(tmp_path: Path) -> None:
@@ -182,7 +178,7 @@ def test_validate_self_gets_path_and_source(tmp_path: Path) -> None:
     write_file(youtube_file, "retries = -1\n")
 
     with pytest.raises(ConfigValueError) as exc_info:
-        MetaKilnConfig.load_from_dir(tmp_path)
+        _ = MetaKilnConfig.load_from_dir(tmp_path)
 
     assert exc_info.value.path == "metakiln.acquire.youtube"
     assert exc_info.value.source == youtube_file
@@ -196,9 +192,7 @@ def test_save_field_writes_only_target_file_and_preserves_unknown_and_comments(
     youtube_file = tmp_path / "metakiln" / "acquire" / "youtube" / "youtube.toml"
     write_file(
         root_file,
-        "# root comment\n"
-        'proxy = ["http://global:8080"]\n'
-        "unknown_keep = 1\n",
+        '# root comment\nproxy = ["http://global:8080"]\nunknown_keep = 1\n',
     )
     write_file(search_file, "limit = 5\n")
     write_file(youtube_file, "# youtube comment\nunknown_leaf = 2\n")
@@ -281,7 +275,7 @@ def test_relative_path_resolution_and_save(tmp_path: Path) -> None:
 
 
 def test_save_to_dir_for_manual_config(tmp_path: Path) -> None:
-    config = YouTubeConfig(proxy=["http://manual:8080"], timeout=12.0)
+    config = YouTubeConfig(proxy=("http://manual:8080",), timeout=12.0)
     assert config.source_path is None
     with pytest.raises(ConfigNotLoaded):
         config.save()
@@ -405,9 +399,9 @@ def test_with_overrides_none_and_unset_semantics(tmp_path: Path) -> None:
 
     # Invalid override does not mutate the original.
     with pytest.raises(ConfigValueError):
-        config.with_overrides({"metakiln.search.limit": "bad"})
+        _ = config.with_overrides({"metakiln.search.limit": "bad"})
     with pytest.raises(ConfigPathError):
-        config.with_overrides({"metakiln.search.unknown": 1})
+        _ = config.with_overrides({"metakiln.search.unknown": 1})
     assert config.search.limit == 10
 
 
@@ -415,9 +409,7 @@ def test_inheritance_global_branch_leaf_and_explicit_none(tmp_path: Path) -> Non
     root_dir = tmp_path / "metakiln"
     write_file(
         root_dir / "metakiln.toml",
-        'proxy = ["http://global1:8080", "http://global2:8080"]\n'
-        'cookies_file = "root-cookies.txt"\n'
-        "timeout = 42.5\n",
+        'proxy = ["http://global1:8080", "http://global2:8080"]\ncookies_file = "root-cookies.txt"\ntimeout = 42.5\n',
     )
     write_file(
         root_dir / "search" / "search.toml",
@@ -433,8 +425,7 @@ def test_inheritance_global_branch_leaf_and_explicit_none(tmp_path: Path) -> Non
     )
     write_file(
         root_dir / "acquire" / "ytdlp" / "ytdlp.toml",
-        "proxy = []\n"
-        'cookies_file = ""\n',
+        'proxy = []\ncookies_file = ""\n',
     )
 
     config = MetaKilnConfig.load_from_dir(tmp_path)
@@ -494,7 +485,9 @@ def test_inheritance_save_field_updates_descendants_without_touching_files(
     assert reloaded.acquire.youtube.timeout == 20.0
 
 
-def test_inherited_empty_list_is_written_even_if_fallback_default(tmp_path: Path) -> None:
+def test_inherited_empty_list_is_written_even_if_fallback_default(
+    tmp_path: Path,
+) -> None:
     root_dir = tmp_path / "metakiln"
     root_file = root_dir / "metakiln.toml"
     youtube_file = root_dir / "acquire" / "youtube" / "youtube.toml"
@@ -517,7 +510,7 @@ def test_inherited_proxy_string_is_rejected(tmp_path: Path) -> None:
         'proxy = "http://single:8080"\n',
     )
     with pytest.raises(ConfigValueError) as exc_info:
-        MetaKilnConfig.load_from_dir(tmp_path)
+        _ = MetaKilnConfig.load_from_dir(tmp_path)
     assert exc_info.value.path == "metakiln.proxy"
     assert exc_info.value.source == tmp_path / "metakiln" / "metakiln.toml"
 
@@ -544,29 +537,30 @@ def test_walk_order_and_paths(tmp_path: Path) -> None:
 def test_invalid_child_name_mismatch(tmp_path: Path) -> None:
     @dataclass
     class BrokenChild(ToolConfig):
-        NAME = "broken"
+        NAME: ClassVar[str] = "broken"
 
     @dataclass
     class BrokenRoot(ToolConfig):
-        NAME = "broken_root"
+        NAME: ClassVar[str] = "broken_root"
 
         child: BrokenChild = field(default_factory=BrokenChild)
 
     # The field is named "child", but the child's NAME is "broken".
     write_file(tmp_path / "broken_root" / "broken_root.toml", "")
     with pytest.raises(ConfigValueError):
-        BrokenRoot.load_from_dir(tmp_path)
+        _ = BrokenRoot.load_from_dir(tmp_path)
 
 
 def test_invalid_inherit_declaration_raises_type_error() -> None:
     with pytest.raises(TypeError):
+
         @dataclass
         class BadConfig(ToolConfig):
-            NAME = "bad"
+            NAME: ClassVar[str] = "bad"
 
             values: list[int] = field(
                 default_factory=list,
                 metadata={"inherit": True},
             )
 
-        BadConfig()
+        _ = BadConfig()

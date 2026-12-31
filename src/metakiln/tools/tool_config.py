@@ -14,13 +14,25 @@ import sys
 import tempfile
 import tomllib
 import types as types_mod
-from collections.abc import Iterator, Mapping
+from annotationlib import Format, get_annotations
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import MISSING, dataclass, field, fields
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, ClassVar, Final, Self, Union, get_args, get_origin, get_type_hints
+from typing import (
+    ClassVar,
+    Final,
+    Self,
+    cast,
+    final,
+    get_args,
+    get_origin,
+    get_type_hints,
+    override,
+)
 
 import tomlkit
+from tomlkit.exceptions import ParseError as TomlKitParseError
 
 _NAME_RE = re.compile(r"^[a-z0-9_]+$")
 _INTERNAL_FIELDS = frozenset(
@@ -37,11 +49,13 @@ _REMOVE = object()
 _UNRESOLVED = object()
 
 
+@final
 class _UnsetType:
     """Singleton sentinel meaning "inherit from the nearest ancestor"."""
 
     __slots__ = ()
 
+    @override
     def __repr__(self) -> str:
         return "UNSET"
 
@@ -57,6 +71,10 @@ UNSET: Final[_UnsetType] = _UnsetType()
 
 class ConfigError(Exception):
     """Base class for all configuration errors."""
+
+    message: str
+    path: str | None
+    source: Path | None
 
     def __init__(
         self,
@@ -138,7 +156,7 @@ class _FieldSpec:
     ft: _FieldType | None
     child_class: type[ToolConfig] | None
     default: object
-    default_factory: object
+    default_factory: Callable[[], object] | None
     inherit: bool
 
 
@@ -192,7 +210,7 @@ def _build_scalar_type(tp: object) -> _FieldType:
 def _build_non_optional_type(tp: object) -> _FieldType:
     origin = get_origin(tp)
     if origin is tuple:
-        args = get_args(tp)
+        args = cast(tuple[object, ...], get_args(tp))
         if len(args) != 2 or args[1] is not Ellipsis:
             raise TypeError(
                 f"unsupported tuple type {tp!r}: only tuple[T, ...] is supported"
@@ -200,7 +218,7 @@ def _build_non_optional_type(tp: object) -> _FieldType:
         item = _build_scalar_type(args[0])
         return _FieldType("tuple", item=item)
     if origin is list:
-        args = get_args(tp)
+        args = cast(tuple[object, ...], get_args(tp))
         if len(args) != 1:
             raise TypeError(f"unsupported list type {tp!r}")
         item = _build_scalar_type(args[0])
@@ -212,13 +230,13 @@ def _build_field_type(annotation: object) -> _FieldType:
     optional = False
     tp = annotation
     origin = get_origin(tp)
-    if origin is Union or origin is types_mod.UnionType:
-        args = get_args(tp)
+    if origin is types_mod.UnionType:
+        args = cast(tuple[object, ...], get_args(tp))
         if len(args) != 2 or type(None) not in args:
             raise TypeError(f"unsupported union config type: {tp!r}")
         optional = True
         tp = args[0] if args[1] is type(None) else args[1]
-        if get_origin(tp) in (Union, types_mod.UnionType):
+        if get_origin(tp) is types_mod.UnionType:
             raise TypeError(f"nested optional config type is not supported: {tp!r}")
     base = _build_non_optional_type(tp)
     if optional:
@@ -236,9 +254,7 @@ def _is_inheritable_type(ft: _FieldType) -> bool:
         return True
     if ft.kind in {"str", "path"} and ft.optional:
         return True
-    if ft.kind in {"tuple", "list"} and not ft.optional:
-        return True
-    return False
+    return bool(ft.kind in {"tuple", "list"} and not ft.optional)
 
 
 def _is_optional_text(ft: _FieldType) -> bool:
@@ -263,15 +279,17 @@ def _type_label(ft: _FieldType) -> str:
 def _default_value(spec: _FieldSpec) -> object:
     if spec.default is not MISSING:
         return copy.deepcopy(spec.default)
-    if spec.default_factory is not MISSING:
-        return spec.default_factory()  # type: ignore[operator]
+    if spec.default_factory is not None:
+        return spec.default_factory()
     raise TypeError(f"config field {spec.name!r} has no default")
 
 
 def _values_equal(left: object, right: object) -> bool:
     if type(left) is not type(right):
         if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
-            return list(left) == list(right)
+            left_items = cast(list[object] | tuple[object, ...], left)
+            right_items = cast(list[object] | tuple[object, ...], right)
+            return list(left_items) == list(right_items)
         return False
     return bool(left == right)
 
@@ -288,7 +306,14 @@ def _resolve_path(
             raise ConfigValueError("path must not be empty", path=path, source=source)
         candidate = Path(raw).expanduser()
     elif isinstance(raw, os.PathLike):
-        candidate = Path(raw).expanduser()
+        fspath = os.fspath(raw)
+        if not isinstance(fspath, str):
+            raise ConfigValueError(
+                f"expected path string, got {type(fspath).__name__}",
+                path=path,
+                source=source,
+            )
+        candidate = Path(fspath).expanduser()
     else:
         raise ConfigValueError(
             f"expected path string, got {type(raw).__name__}",
@@ -325,7 +350,7 @@ def _parse_toml_value(
             )
         return raw
     if kind == "float":
-        if type(raw) not in (int, float):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             raise ConfigValueError(
                 f"expected float, got {type(raw).__name__}", path=path, source=source
             )
@@ -361,6 +386,7 @@ def _parse_toml_value(
                 f"expected {kind}, got {type(raw).__name__}", path=path, source=source
             )
         assert ft.item is not None
+        raw_items = cast(list[object], raw)
         parsed = [
             _parse_toml_value(
                 ft.item,
@@ -370,12 +396,10 @@ def _parse_toml_value(
                 config_dir=config_dir,
                 inherited=False,
             )
-            for index, item in enumerate(raw)
+            for index, item in enumerate(raw_items)
         ]
         return tuple(parsed) if kind == "tuple" else parsed
-    raise ConfigValueError(
-        f"unsupported field type {kind}", path=path, source=source
-    )
+    raise ConfigValueError(f"unsupported field type {kind}", path=path, source=source)
 
 
 def _check_effective_value(
@@ -418,6 +442,7 @@ def _check_effective_value(
                 f"expected Path, got {type(value).__name__}", path=path, source=source
             )
     elif kind == "enum":
+        assert ft.enum_type is not None
         if not isinstance(value, ft.enum_type):
             raise ConfigValueError(
                 f"expected {_type_label(ft)}, got {type(value).__name__}",
@@ -431,7 +456,8 @@ def _check_effective_value(
                 f"expected {kind}, got {type(value).__name__}", path=path, source=source
             )
         assert ft.item is not None
-        for index, item in enumerate(value):
+        items = cast(tuple[object, ...] | list[object], value)
+        for index, item in enumerate(items):
             _check_effective_value(
                 ft.item, item, path=f"{path}[{index}]", source=source
             )
@@ -472,7 +498,7 @@ def _coerce_python_value(
             )
         return value
     if kind == "float":
-        if type(value) not in (int, float):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ConfigValueError(
                 f"expected float, got {type(value).__name__}", path=path, source=source
             )
@@ -510,6 +536,7 @@ def _coerce_python_value(
                 f"expected {kind}, got {type(value).__name__}", path=path, source=source
             )
         assert ft.item is not None
+        items = cast(list[object] | tuple[object, ...], value)
         parsed = [
             _coerce_python_value(
                 ft.item,
@@ -519,12 +546,10 @@ def _coerce_python_value(
                 config_dir=config_dir,
                 inherited=False,
             )
-            for index, item in enumerate(value)
+            for index, item in enumerate(items)
         ]
         return tuple(parsed) if kind == "tuple" else parsed
-    raise ConfigValueError(
-        f"unsupported field type {kind}", path=path, source=source
-    )
+    raise ConfigValueError(f"unsupported field type {kind}", path=path, source=source)
 
 
 def _to_toml_value(ft: _FieldType, value: object) -> object:
@@ -539,38 +564,31 @@ def _to_toml_value(ft: _FieldType, value: object) -> object:
         return value.value
     if kind in {"tuple", "list"}:
         assert ft.item is not None
-        assert isinstance(value, (list, tuple))
-        return [_to_toml_value(ft.item, item) for item in value]
+        values = cast(list[object] | tuple[object, ...], value)
+        return [_to_toml_value(ft.item, item) for item in values]
     return value
 
 
 def _resolve_hints(cls: type[ToolConfig]) -> dict[str, object]:
     try:
         return get_type_hints(cls)
-    except Exception:
+    except NameError:
         pass
     module = sys.modules.get(cls.__module__)
     namespace: dict[str, object] = dict(vars(module)) if module is not None else {}
     namespace[cls.__name__] = cls
     hints: dict[str, object] = {}
     for base in reversed(cls.__mro__):
-        annotations = base.__dict__.get("__annotations__", {})
-        if not isinstance(annotations, Mapping):
-            continue
+        annotations = get_annotations(base, format=Format.STRING, eval_str=False)
         for name, raw in annotations.items():
-            if isinstance(raw, str):
-                try:
-                    hints[name] = eval(raw, namespace, namespace)  # noqa: S307
-                except Exception:
-                    hints[name] = _UNRESOLVED
-            else:
-                hints[name] = raw
+            try:
+                hints[name] = eval(raw, namespace, namespace)
+            except NameError, TypeError, AttributeError, SyntaxError:
+                hints[name] = _UNRESOLVED
     return hints
 
 
 def _build_schema(cls: type[ToolConfig]) -> _ConfigSchema:
-    if not isinstance(cls, type):
-        raise TypeError("ToolConfig schema requires a class")
     hints = _resolve_hints(cls)
     leaf_fields: list[_FieldSpec] = []
     child_fields: list[_FieldSpec] = []
@@ -579,13 +597,12 @@ def _build_schema(cls: type[ToolConfig]) -> _ConfigSchema:
         if dc_field.name in _INTERNAL_FIELDS:
             continue
         annotation = hints.get(dc_field.name, dc_field.type)
-        default = dc_field.default if dc_field.default is not MISSING else _MISSING
-        factory = (
-            dc_field.default_factory
-            if dc_field.default_factory is not MISSING
-            else _MISSING
-        )
-        if default is _MISSING and factory is _MISSING:
+        raw_default = cast(object, dc_field.default)
+        default = raw_default if raw_default is not MISSING else _MISSING
+        factory: Callable[[], object] | None = None
+        if dc_field.default_factory is not MISSING:
+            factory = cast(Callable[[], object], dc_field.default_factory)
+        if default is _MISSING and factory is None:
             raise TypeError(
                 f"{cls.__name__}.{dc_field.name}: config field must have a default"
             )
@@ -599,7 +616,7 @@ def _build_schema(cls: type[ToolConfig]) -> _ConfigSchema:
                     f"{cls.__name__}.{dc_field.name}: cannot resolve annotation"
                 )
 
-        inherit_raw = dc_field.metadata.get("inherit", False)
+        inherit_raw = cast(object, dc_field.metadata.get("inherit", False))
         if not isinstance(inherit_raw, bool):
             raise TypeError(
                 f"{cls.__name__}.{dc_field.name}: metadata 'inherit' must be bool"
@@ -623,21 +640,19 @@ def _build_schema(cls: type[ToolConfig]) -> _ConfigSchema:
             continue
         if default is not _MISSING and isinstance(default, ToolConfig):
             raise TypeError(
-                f"{cls.__name__}.{dc_field.name}: ToolConfig field must be annotated "
-                "with a ToolConfig subclass"
+                f"{cls.__name__}.{dc_field.name}: ToolConfig field must be annotated with a ToolConfig subclass"
             )
 
+        annotation = cast(object, annotation)
         ft = _build_field_type(annotation)
         if inherit_raw:
-            if factory is not _MISSING:
+            if factory is not None:
                 raise TypeError(
-                    f"{cls.__name__}.{dc_field.name}: inherited field cannot use "
-                    "default_factory"
+                    f"{cls.__name__}.{dc_field.name}: inherited field cannot use default_factory"
                 )
             if not _is_inheritable_type(ft):
                 raise TypeError(
-                    f"{cls.__name__}.{dc_field.name}: type {_type_label(ft)} "
-                    "cannot be marked as inherited"
+                    f"{cls.__name__}.{dc_field.name}: type {_type_label(ft)} cannot be marked as inherited"
                 )
 
         leaf_fields.append(
@@ -673,36 +688,37 @@ def _child_entries(node: ToolConfig) -> list[tuple[_FieldSpec, ToolConfig]]:
     schema = _get_schema(type(node))
     entries: list[tuple[_FieldSpec, ToolConfig]] = []
     seen: set[str] = set()
+    source_path = node.source_path
     for spec in schema.child_fields:
-        child = getattr(node, spec.name)
+        child = cast(object, getattr(node, spec.name))
         if not isinstance(child, ToolConfig):
             raise ConfigValueError(
                 f"field {spec.name!r} must be a ToolConfig instance",
                 path=_field_path(node, spec.name),
-                source=node._source_path,
+                source=source_path,
             )
         if spec.child_class is not None and not isinstance(child, spec.child_class):
             raise ConfigValueError(
                 f"field {spec.name!r} must be {spec.child_class.__name__}",
                 path=_field_path(node, spec.name),
-                source=node._source_path,
+                source=source_path,
             )
         if spec.name != child.NAME:
             raise ConfigValueError(
                 f"child field {spec.name!r} must match child NAME {child.NAME!r}",
                 path=_field_path(node, spec.name),
-                source=node._source_path,
+                source=source_path,
             )
         _validate_name(
             child.NAME,
             path=_field_path(node, spec.name),
-            source=node._source_path,
+            source=source_path,
         )
         if child.NAME in seen:
             raise ConfigValueError(
                 f"duplicate child NAME {child.NAME!r}",
                 path=_field_path(node, spec.name),
-                source=node._source_path,
+                source=source_path,
             )
         seen.add(child.NAME)
         entries.append((spec, child))
@@ -710,12 +726,13 @@ def _child_entries(node: ToolConfig) -> list[tuple[_FieldSpec, ToolConfig]]:
 
 
 def _config_dir(node: ToolConfig) -> Path:
-    if node._source_path is not None:
-        return node._source_path.parent
+    source_path = node.source_path
+    if source_path is not None:
+        return source_path.parent
     return Path.cwd()
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
+def _read_toml(path: Path) -> dict[str, object]:
     if not path.is_file():
         raise ConfigFileError("config path is not a regular file", source=path)
     try:
@@ -725,9 +742,7 @@ def _read_toml(path: Path) -> dict[str, Any]:
         raise ConfigParseError(f"invalid TOML: {exc}", source=path) from exc
     except OSError as exc:
         raise ConfigFileError(f"cannot read config file: {exc}", source=path) from exc
-    if not isinstance(data, dict):
-        raise ConfigParseError("TOML root must be a table", source=path)
-    return data
+    return cast(dict[str, object], data)
 
 
 def _atomic_write(path: Path, data: bytes, *, default_mode: int) -> None:
@@ -747,9 +762,9 @@ def _atomic_write(path: Path, data: bytes, *, default_mode: int) -> None:
         temp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
+                _ = handle.write(data)
                 handle.flush()
-                os.fsync(handle.fileno())
+                _ = os.fsync(handle.fileno())
             os.chmod(temp_path, mode)
             os.replace(temp_path, path)
         except Exception:
@@ -777,7 +792,7 @@ def _update_toml_file(path: Path, updates: Mapping[str, object]) -> None:
             ) from exc
         try:
             document = tomlkit.parse(old_text)
-        except Exception as exc:
+        except TomlKitParseError as exc:
             raise ConfigParseError(f"invalid TOML: {exc}", source=path) from exc
     else:
         old_text = None
@@ -787,7 +802,7 @@ def _update_toml_file(path: Path, updates: Mapping[str, object]) -> None:
     for name, value in updates.items():
         if value is _REMOVE:
             if name in document:
-                document.remove(name)
+                _ = document.remove(name)
                 changed = True
         else:
             document[name] = value
@@ -801,143 +816,40 @@ def _update_toml_file(path: Path, updates: Mapping[str, object]) -> None:
     _atomic_write(path, new_text.encode("utf-8"), default_mode=0o644)
 
 
-def _field_toml_update(node: ToolConfig, spec: _FieldSpec) -> object:
-    assert spec.ft is not None
-    if spec.inherit:
-        local = node._local_inherited.get(spec.name, UNSET)
-        if local is UNSET:
-            return _REMOVE
-        if local is None:
-            return ""
-        if _is_sequence(spec.ft) and len(local) == 0:  # type: ignore[arg-type]
-            return []
-        return _to_toml_value(spec.ft, local)
-    value = getattr(node, spec.name)
-    default = _default_value(spec)
-    if value is None or _values_equal(value, default):
-        return _REMOVE
-    return _to_toml_value(spec.ft, value)
-
-
-def _node_full_updates(node: ToolConfig) -> dict[str, object]:
-    schema = _get_schema(type(node))
-    return {spec.name: _field_toml_update(node, spec) for spec in schema.leaf_fields}
-
-
 def _resolve_target(
     root: ToolConfig,
     path: str | tuple[str, ...],
 ) -> tuple[ToolConfig, _FieldSpec]:
     if isinstance(path, str):
         parts = tuple(path.split(".")) if path else ()
-    elif isinstance(path, tuple):
-        parts = path
     else:
-        raise ConfigPathError(
-            f"config path must be a string, got {type(path).__name__}"
-        )
-    display = ".".join(str(part) for part in parts)
-    if not parts or any(not isinstance(part, str) or not part for part in parts):
+        parts = path
+    display = ".".join(parts)
+    if not parts or any(not part for part in parts):
         raise ConfigPathError("config path is empty or contains an empty segment")
-    root_prefix = root._path or root.NAME
+    root_prefix = root.path
     if not root_prefix or parts[0] != root_prefix:
         raise ConfigPathError(
             f"config path must start with {root_prefix or root.NAME!r}",
             path=display,
         )
     if len(parts) < 2:
-        raise ConfigPathError(
-            "config path must point to a leaf field", path=display
-        )
+        raise ConfigPathError("config path must point to a leaf field", path=display)
     current = root
     for segment in parts[1:-1]:
         child_map = {
-            child.NAME: (spec, child)
-            for spec, child in _child_entries(current)
+            child.NAME: (spec, child) for spec, child in _child_entries(current)
         }
         found = child_map.get(segment)
         if found is None:
-            raise ConfigPathError(
-                f"unknown config node {segment!r}", path=display
-            )
+            raise ConfigPathError(f"unknown config node {segment!r}", path=display)
         _spec, current = found
     field_name = parts[-1]
     schema = _get_schema(type(current))
     spec = schema.leaf_map.get(field_name)
     if spec is None:
-        raise ConfigPathError(
-            f"unknown config field {field_name!r}", path=display
-        )
+        raise ConfigPathError(f"unknown config field {field_name!r}", path=display)
     return current, spec
-
-
-def _apply_field_value(
-    root: ToolConfig,
-    node: ToolConfig,
-    spec: _FieldSpec,
-    value: object,
-) -> None:
-    assert spec.ft is not None
-    field_path = _field_path(node, spec.name)
-    if spec.inherit:
-        if value is UNSET:
-            new_local: object = UNSET
-        elif value is None:
-            if not _is_optional_text(spec.ft):
-                raise ConfigValueError(
-                    f"null is not allowed for inherited field of type "
-                    f"{_type_label(spec.ft)}",
-                    path=field_path,
-                    source=node._source_path,
-                )
-            new_local = None
-        else:
-            new_local = _coerce_python_value(
-                spec.ft,
-                value,
-                path=field_path,
-                source=node._source_path,
-                config_dir=_config_dir(node),
-                inherited=True,
-            )
-        old_local = node._local_inherited.get(spec.name, _MISSING)
-        node._local_inherited[spec.name] = new_local
-        try:
-            root._resolve_inheritance(inherited={})
-            root.validate()
-        except Exception:
-            if old_local is _MISSING:
-                node._local_inherited.pop(spec.name, None)
-            else:
-                node._local_inherited[spec.name] = old_local
-            root._resolve_inheritance(inherited={})
-            raise
-        return
-
-    if value is UNSET:
-        raise ConfigValueError(
-            "UNSET is only valid for inherited fields",
-            path=field_path,
-            source=node._source_path,
-        )
-    if value is None:
-        new_value = _default_value(spec)
-    else:
-        new_value = _coerce_python_value(
-            spec.ft,
-            value,
-            path=field_path,
-            source=node._source_path,
-            config_dir=_config_dir(node),
-            inherited=False,
-        )
-    old_value = getattr(node, spec.name)
-    setattr(node, spec.name, new_value)
-    try:
-        root.validate()
-    except Exception:
-        setattr(node, spec.name, old_value)
-        raise
 
 
 @dataclass
@@ -980,7 +892,7 @@ class ToolConfig:
     def __post_init__(self) -> None:
         schema = _get_schema(type(self))
         for spec in schema.inherited_fields:
-            current = getattr(self, spec.name)
+            current = cast(object, getattr(self, spec.name))
             default = _default_value(spec)
             if current is UNSET or _values_equal(current, default):
                 continue
@@ -995,6 +907,99 @@ class ToolConfig:
             )
             setattr(self, spec.name, parsed)
             self._local_inherited[spec.name] = parsed
+
+    def _field_toml_update(self, spec: _FieldSpec) -> object:
+        assert spec.ft is not None
+        if spec.inherit:
+            local = self._local_inherited.get(spec.name, UNSET)
+            if local is UNSET:
+                return _REMOVE
+            if local is None:
+                return ""
+            if (
+                _is_sequence(spec.ft)
+                and isinstance(local, (tuple, list))
+                and len(cast(list[object] | tuple[object, ...], local)) == 0
+            ):
+                return []
+            return _to_toml_value(spec.ft, cast(object, local))
+        value = cast(object, getattr(self, spec.name))
+        default = _default_value(spec)
+        if value is None or _values_equal(value, default):
+            return _REMOVE
+        return _to_toml_value(spec.ft, value)
+
+    def _node_full_updates(self) -> dict[str, object]:
+        schema = _get_schema(type(self))
+        return {spec.name: self._field_toml_update(spec) for spec in schema.leaf_fields}
+
+    def _apply_field_value(
+        self,
+        node: ToolConfig,
+        spec: _FieldSpec,
+        value: object,
+    ) -> None:
+        assert spec.ft is not None
+        field_path = _field_path(node, spec.name)
+        source_path = node.source_path
+        if spec.inherit:
+            if value is UNSET:
+                new_local: object = UNSET
+            elif value is None:
+                if not _is_optional_text(spec.ft):
+                    raise ConfigValueError(
+                        f"null is not allowed for inherited field of type {_type_label(spec.ft)}",
+                        path=field_path,
+                        source=source_path,
+                    )
+                new_local = None
+            else:
+                new_local = _coerce_python_value(
+                    spec.ft,
+                    value,
+                    path=field_path,
+                    source=source_path,
+                    config_dir=_config_dir(node),
+                    inherited=True,
+                )
+            old_local = node._local_inherited.get(spec.name, _MISSING)
+            node._local_inherited[spec.name] = new_local
+            try:
+                self._resolve_inheritance(inherited={})
+                self.validate()
+            except Exception:
+                if old_local is _MISSING:
+                    _ = node._local_inherited.pop(spec.name, None)
+                else:
+                    node._local_inherited[spec.name] = old_local
+                self._resolve_inheritance(inherited={})
+                raise
+            return
+
+        if value is UNSET:
+            raise ConfigValueError(
+                "UNSET is only valid for inherited fields",
+                path=field_path,
+                source=source_path,
+            )
+        if value is None:
+            new_value = _default_value(spec)
+        else:
+            new_value = _coerce_python_value(
+                spec.ft,
+                value,
+                path=field_path,
+                source=source_path,
+                config_dir=_config_dir(node),
+                inherited=False,
+            )
+        old_value = cast(object, getattr(node, spec.name))
+        setattr(node, spec.name, new_value)
+        try:
+            self.validate()
+        except Exception:
+            setattr(node, spec.name, old_value)
+            raise
 
     @classmethod
     def load_from_dir(cls, parent_dir: Path) -> Self:
@@ -1114,7 +1119,7 @@ class ToolConfig:
                         path=field_path,
                         source=self._source_path,
                     )
-            value = getattr(self, spec.name)
+            value = cast(object, getattr(self, spec.name))
             _check_effective_value(
                 spec.ft,
                 value,
@@ -1158,7 +1163,7 @@ class ToolConfig:
         for node_path, node in nodes:
             assert node._source_path is not None
             try:
-                _update_toml_file(node._source_path, _node_full_updates(node))
+                _update_toml_file(node._source_path, node._node_full_updates())
             except ConfigError as exc:
                 raise exc.with_context(path=node_path) from exc
 
@@ -1207,20 +1212,20 @@ class ToolConfig:
         if spec.inherit:
             old = node._local_inherited.get(spec.name, _MISSING)
         else:
-            old = getattr(node, spec.name)
+            old = cast(object, getattr(node, spec.name))
 
         def restore() -> None:
             if spec.inherit:
                 if old is _MISSING:
-                    node._local_inherited.pop(spec.name, None)
+                    _ = node._local_inherited.pop(spec.name, None)
                 else:
                     node._local_inherited[spec.name] = old
                 self._resolve_inheritance(inherited={})
             else:
                 setattr(node, spec.name, old)
 
-        _apply_field_value(self, node, spec, value)
-        update = _field_toml_update(node, spec)
+        self._apply_field_value(node, spec, value)
+        update = node._field_toml_update(spec)
         try:
             _update_toml_file(
                 node._source_path,
@@ -1254,7 +1259,7 @@ class ToolConfig:
                 path=path,
                 source=node._source_path,
             )
-        value = getattr(node, spec.name)
+        value = cast(object, getattr(node, spec.name))
         if value is None:
             raise ConfigValueError(
                 "path field is None",
@@ -1275,13 +1280,7 @@ class ToolConfig:
                     path=path,
                 )
             target = (node._source_path.parent / target).resolve(strict=False)
-        if not isinstance(data, (bytes, bytearray)):
-            raise ConfigValueError(
-                "replace_file data must be bytes",
-                path=path,
-                source=node._source_path,
-            )
-        _atomic_write(target, bytes(data), default_mode=0o600)
+        _atomic_write(target, data, default_mode=0o600)
 
     def clone(self) -> Self:
         return copy.deepcopy(self)
@@ -1290,7 +1289,7 @@ class ToolConfig:
         clone = self.clone()
         for path, value in values.items():
             node, spec = _resolve_target(clone, path)
-            _apply_field_value(clone, node, spec, value)
+            clone._apply_field_value(node, spec, value)
         clone._resolve_inheritance(inherited={})
         clone.validate()
         for _path, node in clone.walk():
@@ -1298,11 +1297,11 @@ class ToolConfig:
             node._read_only = True
         return clone
 
-    def walk(self) -> Iterator[tuple[str, "ToolConfig"]]:
+    def walk(self) -> Iterator[tuple[str, ToolConfig]]:
         base = self._path or self.NAME
         yield from self._walk_from(base)
 
-    def _walk_from(self, prefix: str) -> Iterator[tuple[str, "ToolConfig"]]:
+    def _walk_from(self, prefix: str) -> Iterator[tuple[str, ToolConfig]]:
         yield prefix, self
         for _spec, child in _child_entries(self):
             child_prefix = f"{prefix}.{child.NAME}" if prefix else child.NAME
@@ -1318,6 +1317,7 @@ class ToolConfig:
 
 
 __all__ = [
+    "UNSET",
     "ConfigError",
     "ConfigFileError",
     "ConfigNotLoaded",
@@ -1327,5 +1327,4 @@ __all__ = [
     "ConfigValueError",
     "ConfigWarning",
     "ToolConfig",
-    "UNSET",
 ]
