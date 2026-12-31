@@ -42,9 +42,10 @@ from mutagen.id3 import (
 )
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm, MP4Tags
 
-from ..capabilities import WritePolicy, WriteReport
+from ..capabilities import UnsupportedPolicy, WritePolicy, WriteReport
 from ..errors import (
     MetadataWriteError,
+    UnsupportedFieldError,
     UnsupportedFormatError,
     WriteVerificationError,
 )
@@ -167,14 +168,26 @@ def write_file(
         raise UnsupportedFormatError(str(path))
 
     report = WriteReport(backend=backend.name, container=detected.container)
-    before = path.stat().st_size
+    unsupported = _unsupported_fields(metadata, detected.container)
+    if unsupported:
+        report.skipped.extend(unsupported)
+        if policy.on_unsupported is UnsupportedPolicy.ERROR:
+            field, _reason = unsupported[0]
+            raise UnsupportedFieldError(field, detected.container.value)
+    try:
+        before = path.stat().st_size
+    except OSError as exc:
+        raise MetadataWriteError(str(path), str(exc)) from exc
 
     if policy.atomic:
-        descriptor, temp_name = tempfile.mkstemp(
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            dir=path.parent,
-        )
+        try:
+            descriptor, temp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                dir=path.parent,
+            )
+        except OSError as exc:
+            raise MetadataWriteError(str(path), str(exc)) from exc
         os.close(descriptor)
         temp_path = Path(temp_name)
         try:
@@ -269,9 +282,13 @@ def _write_id3(
     _id3_texts(tags, "TPE1", artists, "artists", policy, report)
     _id3_text(tags, "TSOP", metadata.artist_sort, "artist_sort", policy, report)
     if metadata.date is not None:
+        tags.delall("TYER")
+        tags.delall("TDAT")
         _id3_texts(tags, "TDRC", [str(metadata.date)], "date", policy, report)
     elif policy.remove_missing:
         tags.delall("TDRC")
+        tags.delall("TYER")
+        tags.delall("TDAT")
         report.written.append("date")
     _id3_text(
         tags,
@@ -301,11 +318,21 @@ def _write_id3(
     _id3_text(tags, "TLAN", metadata.language, "language", policy, report)
     _id3_text(tags, "GRP1", metadata.grouping, "grouping", policy, report)
 
-    if metadata.comment is not None or policy.remove_missing:
+    if metadata.comment is not None:
         _replace_id3_comment(tags, metadata.comment, report)
+    elif policy.remove_missing:
+        had_comment = bool(tags.getall("COMM"))
+        tags.delall("COMM")
+        if had_comment:
+            report.written.append("comment")
 
-    if metadata.lyrics is not None or policy.remove_missing:
+    if metadata.lyrics is not None:
         _replace_id3_lyrics(tags, metadata.lyrics, report)
+    elif policy.remove_missing:
+        had_lyrics = bool(tags.getall("USLT"))
+        tags.delall("USLT")
+        if had_lyrics:
+            report.written.append("lyrics")
 
     _id3_producer(tags, metadata, policy, report)
     _id3_musicbrainz(tags, metadata, policy, report)
@@ -361,6 +388,9 @@ def _write_id3(
                 policy,
                 report,
             )
+        elif policy.remove_missing:
+            tags.delall("TCMP")
+            report.written.append("audio.compilation")
         _id3_text(tags, "TPUB", audio.label, "audio.label", policy, report)
         _id3_text(tags, "TSRC", audio.isrc, "audio.isrc", policy, report)
         if audio.bpm is not None:
@@ -372,6 +402,9 @@ def _write_id3(
                 policy,
                 report,
             )
+        elif policy.remove_missing:
+            tags.delall("TBPM")
+            report.written.append("audio.bpm")
         _id3_text(tags, "TKEY", audio.key, "audio.key", policy, report)
         _id3_text(
             tags,
@@ -399,6 +432,7 @@ def _write_id3(
             )
         elif policy.remove_missing:
             tags.delall("TXXX:MOVEMENTTOTAL")
+            report.written.append("audio.movement_total")
         if audio.rating is not None:
             tags.delall("POPM")
             tags.add(
@@ -411,6 +445,7 @@ def _write_id3(
             report.written.append("audio.rating")
         elif policy.remove_missing:
             tags.delall("POPM")
+            report.written.append("audio.rating")
 
 
 def _id3_text(
@@ -693,9 +728,11 @@ def _write_flac(
         raise UnsupportedFormatError("Vorbis comment block could not be created")
     _write_vorbis_common(tags, metadata, policy, report)
     _write_vorbis_audio(tags, metadata, policy, report)
+    _write_vorbis_video(tags, metadata, policy, report)
 
     if _artwork(metadata) or policy.remove_missing or policy.remove_artwork:
         audio_file.clear_pictures()
+        _delete_vorbis_artwork_tags(tags)
         for image in _artwork(metadata):
             audio_file.add_picture(_flac_picture(image))
         report.written.append("artwork")
@@ -715,9 +752,10 @@ def _write_ogg(
         raise UnsupportedFormatError("Vorbis comment block could not be created")
     _write_vorbis_common(tags, metadata, policy, report)
     _write_vorbis_audio(tags, metadata, policy, report)
+    _write_vorbis_video(tags, metadata, policy, report)
 
     if _artwork(metadata) or policy.remove_missing or policy.remove_artwork:
-        _delete_tag(tags, "METADATA_BLOCK_PICTURE")
+        _delete_vorbis_artwork_tags(tags)
         if _artwork(metadata):
             tags["METADATA_BLOCK_PICTURE"] = [
                 base64.b64encode(_flac_picture_bytes(image)).decode("ascii")
@@ -747,6 +785,8 @@ def _write_vorbis_common(
         policy,
         report,
     )
+    if metadata.date is not None or policy.remove_missing:
+        _delete_tag(tags, "YEAR")
     _vorbis_text(
         tags,
         "ORIGINALDATE",
@@ -755,6 +795,8 @@ def _write_vorbis_common(
         policy,
         report,
     )
+    if metadata.original_date is not None or policy.remove_missing:
+        _delete_tag(tags, "ORIGINAL_DATE")
     _vorbis_text(
         tags,
         "RELEASEDATE",
@@ -763,6 +805,8 @@ def _write_vorbis_common(
         policy,
         report,
     )
+    if metadata.release_date is not None or policy.remove_missing:
+        _delete_tag(tags, "RELEASE_DATE")
     _vorbis_text(tags, "MOOD", metadata.mood, "mood", policy, report)
     _vorbis_text(tags, "WORK", metadata.work, "work", policy, report)
     _vorbis_text(tags, "SUBTITLE", metadata.subtitle, "subtitle", policy, report)
@@ -786,13 +830,16 @@ def _write_vorbis_common(
     _vorbis_values(tags, "COMPOSER", metadata.composer, "composer", policy, report)
     _vorbis_values(tags, "LYRICIST", metadata.lyricist, "lyricist", policy, report)
     _vorbis_values(tags, "CONDUCTOR", metadata.conductor, "conductor", policy, report)
+    _vorbis_values(tags, "PRODUCER", metadata.producer, "producer", policy, report)
     _vorbis_text(tags, "COPYRIGHT", metadata.copyright, "copyright", policy, report)
     _vorbis_text(tags, "LANGUAGE", metadata.language, "language", policy, report)
     _vorbis_text(tags, "GROUPING", metadata.grouping, "grouping", policy, report)
     if metadata.lyrics is not None:
+        _delete_tag(tags, "UNSYNCEDLYRICS")
         _vorbis_text(tags, "LYRICS", metadata.lyrics.text, "lyrics", policy, report)
     elif policy.remove_missing:
         _delete_tag(tags, "LYRICS")
+        _delete_tag(tags, "UNSYNCEDLYRICS")
         report.written.append("lyrics")
 
     for name, key in _MB_VORBIS_KEYS.items():
@@ -810,6 +857,44 @@ def _write_vorbis_common(
         for key, values in _extra_items(metadata):
             tags[key] = values
             report.written.append(f"extra.{key}")
+
+
+def _write_vorbis_video(
+    tags: VCommentDict,
+    metadata: MediaMetadata,
+    policy: WritePolicy,
+    report: WriteReport,
+) -> None:
+    video = metadata.video
+    if video is None:
+        return
+    _vorbis_text(tags, "SHOW", video.show, "video.show", policy, report)
+    _vorbis_text(
+        tags,
+        "SEASON",
+        str(video.season) if video.season is not None else None,
+        "video.season",
+        policy,
+        report,
+    )
+    _vorbis_text(
+        tags,
+        "EPISODE",
+        str(video.episode) if video.episode is not None else None,
+        "video.episode",
+        policy,
+        report,
+    )
+    _vorbis_text(
+        tags, "EPISODE_ID", video.episode_id, "video.episode_id", policy, report
+    )
+    _vorbis_text(tags, "NETWORK", video.network, "video.network", policy, report)
+    _vorbis_values(tags, "DIRECTOR", video.director, "video.director", policy, report)
+    _vorbis_values(tags, "WRITER", video.writer, "video.writer", policy, report)
+    _vorbis_text(tags, "SYNOPSIS", video.synopsis, "video.synopsis", policy, report)
+    _vorbis_text(tags, "CONTENT_RATING", video.rating, "video.rating", policy, report)
+    _vorbis_values(tags, "KEYWORDS", video.keywords, "video.keywords", policy, report)
+    _vorbis_text(tags, "LOCATION", video.location, "video.location", policy, report)
 
 
 def _write_vorbis_audio(
@@ -861,8 +946,10 @@ def _write_vorbis_audio(
             policy,
             report,
         )
+        _delete_tag(tags, "TOTALTRACKS")
     elif policy.remove_missing:
         _delete_tag(tags, "TRACKTOTAL")
+        _delete_tag(tags, "TOTALTRACKS")
     if audio.disc_number is not None:
         _vorbis_text(
             tags,
@@ -883,8 +970,10 @@ def _write_vorbis_audio(
             policy,
             report,
         )
+        _delete_tag(tags, "TOTALDISCS")
     elif policy.remove_missing:
         _delete_tag(tags, "DISCTOTAL")
+        _delete_tag(tags, "TOTALDISCS")
     if audio.compilation is not None:
         _vorbis_text(
             tags,
@@ -894,10 +983,18 @@ def _write_vorbis_audio(
             policy,
             report,
         )
+    elif policy.remove_missing:
+        _delete_tag(tags, "COMPILATION")
+        report.written.append("audio.compilation")
     _vorbis_text(tags, "LABEL", audio.label, "audio.label", policy, report)
+    if audio.label is not None or policy.remove_missing:
+        _delete_tag(tags, "ORGANIZATION")
     _vorbis_text(tags, "ISRC", audio.isrc, "audio.isrc", policy, report)
     if audio.bpm is not None:
         _vorbis_text(tags, "BPM", str(audio.bpm), "audio.bpm", policy, report)
+    elif policy.remove_missing:
+        _delete_tag(tags, "BPM")
+        report.written.append("audio.bpm")
     _vorbis_text(tags, "INITIALKEY", audio.key, "audio.key", policy, report)
     _vorbis_text(
         tags,
@@ -907,6 +1004,8 @@ def _write_vorbis_audio(
         policy,
         report,
     )
+    if audio.movement_name is not None or policy.remove_missing:
+        _delete_tag(tags, "MOVEMENT_NAME")
     _vorbis_text(
         tags,
         "MOVEMENT",
@@ -923,6 +1022,8 @@ def _write_vorbis_audio(
         policy,
         report,
     )
+    if audio.movement_total is not None or policy.remove_missing:
+        _delete_tag(tags, "MOVEMENT_TOTAL")
     _vorbis_text(
         tags,
         "RATING",
@@ -947,6 +1048,11 @@ def _write_vorbis_audio(
 def _delete_tag(tags: _DeletableTags, key: str) -> None:
     if key in tags:
         del tags[key]
+
+
+def _delete_vorbis_artwork_tags(tags: VCommentDict) -> None:
+    for key in ("METADATA_BLOCK_PICTURE", "COVERART", "COVERARTMIME"):
+        _delete_tag(tags, key)
 
 
 def _vorbis_text(
@@ -1069,6 +1175,9 @@ def _write_mp4(
     _mp4_text(tags, "cprt", metadata.copyright, "copyright", policy, report)
     _mp4_text(tags, "©grp", metadata.grouping, "grouping", policy, report)
     _mp4_freeform(tags, "LANGUAGE", metadata.language, "language", policy, report)
+    _mp4_freeforms(tags, "CONDUCTOR", metadata.conductor, "conductor", policy, report)
+    _mp4_freeforms(tags, "LYRICIST", metadata.lyricist, "lyricist", policy, report)
+    _mp4_freeforms(tags, "PRODUCER", metadata.producer, "producer", policy, report)
 
     audio = metadata.audio
     if audio is not None:
@@ -1098,19 +1207,32 @@ def _write_mp4(
         if audio.compilation is not None:
             tags["cpil"] = bool(audio.compilation)
             report.written.append("audio.compilation")
+        elif policy.remove_missing:
+            tags.pop("cpil", None)
+            report.written.append("audio.compilation")
         if audio.bpm is not None:
             tags["tmpo"] = [int(audio.bpm)]
             report.written.append("audio.bpm")
+        elif policy.remove_missing:
+            tags.pop("tmpo", None)
+            report.written.append("audio.bpm")
         _mp4_freeform(tags, "ISRC", audio.isrc, "audio.isrc", policy, report)
         _mp4_freeform(tags, "LABEL", audio.label, "audio.label", policy, report)
+        _mp4_freeform(tags, "KEY", audio.key, "audio.key", policy, report)
         _mp4_text(
             tags, "©mvn", audio.movement_name, "audio.movement_name", policy, report
         )
         if audio.movement_number is not None:
             tags["©mvi"] = [audio.movement_number]
             report.written.append("audio.movement_number")
+        elif policy.remove_missing:
+            tags.pop("©mvi", None)
+            report.written.append("audio.movement_number")
         if audio.movement_total is not None:
             tags["©mvc"] = [audio.movement_total]
+            report.written.append("audio.movement_total")
+        elif policy.remove_missing:
+            tags.pop("©mvc", None)
             report.written.append("audio.movement_total")
         _mp4_freeform(
             tags,
@@ -1120,23 +1242,16 @@ def _write_mp4(
             policy,
             report,
         )
-        _mp4_freeform(
-            tags, "CONDUCTOR", _join(metadata.conductor), "conductor", policy, report
-        )
-        _mp4_freeform(
-            tags, "LYRICIST", _join(metadata.lyricist), "lyricist", policy, report
-        )
-        for name, value in audio.replaygain.items():
-            description = _RG_ID3_DESCRIPTIONS.get(name)
-            if description:
-                _mp4_freeform(
-                    tags,
-                    description,
-                    f"{value:.2f} dB",
-                    f"audio.replaygain.{name}",
-                    policy,
-                    report,
-                )
+        for name, description in _RG_ID3_DESCRIPTIONS.items():
+            value = audio.replaygain.get(name)
+            _mp4_freeform(
+                tags,
+                description,
+                f"{value:.2f} dB" if value is not None else None,
+                f"audio.replaygain.{name}",
+                policy,
+                report,
+            )
 
     video = metadata.video
     if video is not None:
@@ -1144,18 +1259,34 @@ def _write_mp4(
         if video.season is not None:
             tags["tvsn"] = [video.season]
             report.written.append("video.season")
+        elif policy.remove_missing:
+            tags.pop("tvsn", None)
+            report.written.append("video.season")
         if video.episode is not None:
             tags["tves"] = [video.episode]
+            report.written.append("video.episode")
+        elif policy.remove_missing:
+            tags.pop("tves", None)
             report.written.append("video.episode")
         _mp4_text(tags, "tven", video.episode_id, "video.episode_id", policy, report)
         _mp4_text(tags, "tvnn", video.network, "video.network", policy, report)
         _mp4_text(tags, "ldes", video.synopsis, "video.synopsis", policy, report)
         _mp4_values(tags, "keyw", video.keywords, "video.keywords", policy, report)
-        _mp4_freeform(
-            tags, "DIRECTOR", _join(video.director), "video.director", policy, report
+        _mp4_freeforms(
+            tags, "DIRECTOR", video.director, "video.director", policy, report
         )
-        if video.writer:
-            _mp4_values(tags, "©wrt", video.writer, "video.writer", policy, report)
+        _mp4_freeforms(tags, "WRITER", video.writer, "video.writer", policy, report)
+        _mp4_freeform(
+            tags,
+            "CONTENT_RATING",
+            video.rating,
+            "video.rating",
+            policy,
+            report,
+        )
+        _mp4_freeform(
+            tags, "LOCATION", video.location, "video.location", policy, report
+        )
 
     for name, description in _MB_MP4_NAMES.items():
         value = metadata.musicbrainz_ids.get(name)
@@ -1172,7 +1303,8 @@ def _write_mp4(
 
     if _artwork(metadata) or policy.remove_missing or policy.remove_artwork:
         tags.pop("covr", None)
-        if _artwork(metadata):
+        images = list(_artwork(metadata))
+        if images:
             tags["covr"] = [
                 MP4Cover(
                     image.data,
@@ -1182,8 +1314,16 @@ def _write_mp4(
                         else MP4Cover.FORMAT_JPEG
                     ),
                 )
-                for image in _artwork(metadata)
+                for image in images
             ]
+            if any(
+                str(image.kind) != str(ArtworkKind.FRONT)
+                or image.description is not None
+                for image in images
+            ):
+                report.coerced.append(
+                    ("artwork", "MP4 covr stores only image data and MIME type")
+                )
         report.written.append("artwork")
 
 
@@ -1236,6 +1376,23 @@ def _mp4_freeform(
         report.written.append(field)
 
 
+def _mp4_freeforms(
+    tags: MP4Tags,
+    name: str,
+    values: list[str],
+    field: str,
+    policy: WritePolicy,
+    report: WriteReport,
+) -> None:
+    key = f"----:com.apple.iTunes:{name}"
+    if values:
+        tags[key] = [MP4FreeForm(value.encode("utf-8")) for value in values]
+        report.written.append(field)
+    elif policy.remove_missing:
+        _delete_tag(tags, key)
+        report.written.append(field)
+
+
 # ----------------------------------------------------------------------
 # APEv2 (APE, WavPack, Musepack, TrueAudio)
 # ----------------------------------------------------------------------
@@ -1260,14 +1417,33 @@ def _write_ape(
         elif policy.remove_missing:
             _delete_tag(tags, key)
 
+    def add_multi(key: str, values: list[str], field: str) -> None:
+        if values:
+            tags[key] = list(values)
+            report.written.append(field)
+        elif policy.remove_missing:
+            _delete_tag(tags, key)
+
     artists = metadata.artists or ([metadata.artist] if metadata.artist else [])
     add("Title", metadata.title, "title")
-    add("Artist", _join(artists), "artists")
+    add("TitleSort", metadata.title_sort, "title_sort")
+    add_multi("Artist", artists, "artists")
+    add("ArtistSort", metadata.artist_sort, "artist_sort")
     add("Album", metadata.audio.album if metadata.audio else None, "audio.album")
+    add(
+        "AlbumSort",
+        metadata.audio.album_sort if metadata.audio else None,
+        "audio.album_sort",
+    )
     add(
         "Album Artist",
         metadata.audio.album_artist if metadata.audio else None,
         "audio.album_artist",
+    )
+    add(
+        "AlbumArtistSort",
+        metadata.audio.album_artist_sort if metadata.audio else None,
+        "audio.album_artist_sort",
     )
     add(
         "Track",
@@ -1301,13 +1477,13 @@ def _write_ape(
     add("RELEASECOUNTRY", metadata.release_country, "release_country")
     add("RELEASESTATUS", metadata.release_status, "release_status")
     add("RELEASETYPE", metadata.release_type, "release_type")
-    add("Genre", _join(metadata.genre), "genre")
+    add_multi("Genre", metadata.genre, "genre")
     add("Comment", metadata.comment, "comment")
-    add("Composer", _join(metadata.composer), "composer")
-    add("Lyricist", _join(metadata.lyricist), "lyricist")
-    add("Conductor", _join(metadata.conductor), "conductor")
+    add_multi("Composer", metadata.composer, "composer")
+    add_multi("Lyricist", metadata.lyricist, "lyricist")
+    add_multi("Conductor", metadata.conductor, "conductor")
     add("Lyrics", metadata.lyrics.text if metadata.lyrics else None, "lyrics")
-    add("Producer", _join(metadata.producer), "producer")
+    add_multi("Producer", metadata.producer, "producer")
     add("Copyright", metadata.copyright, "copyright")
     add("Language", metadata.language, "language")
     add("Grouping", metadata.grouping, "grouping")
@@ -1340,8 +1516,13 @@ def _write_ape(
         else None,
         "audio.movement_total",
     )
-    if metadata.audio and metadata.audio.rating is not None:
-        add("Rating", str(metadata.audio.rating), "audio.rating")
+    add(
+        "Rating",
+        str(metadata.audio.rating)
+        if metadata.audio and metadata.audio.rating is not None
+        else None,
+        "audio.rating",
+    )
     if metadata.audio:
         add(
             "Compilation",
@@ -1363,18 +1544,33 @@ def _write_ape(
         add(key, metadata.musicbrainz_ids.get(name), f"musicbrainz_ids.{name}")
     if policy.write_extra:
         for key, values in _extra_items(metadata):
-            add(key, "; ".join(values), f"extra.{key}")
-            if len(values) > 1:
-                report.coerced.append(
-                    (f"extra.{key}", "joined multiple values with '; '")
-                )
+            add_multi(key, values, f"extra.{key}")
 
     if _artwork(metadata) or policy.remove_missing or policy.remove_artwork:
-        _delete_tag(tags, "Cover Art (Front)")
-        image = next(iter(_artwork(metadata)), None)
-        if image is not None:
+        for key in list(tags.keys()):
+            if str(key).lower().startswith("cover art ("):
+                del tags[key]
+        counts: dict[str, int] = {}
+        for image in _artwork(metadata):
+            try:
+                artwork_kind = ArtworkKind(image.kind)
+            except ValueError:
+                artwork_kind = ArtworkKind.OTHER
+            label = {
+                ArtworkKind.FRONT: "Front",
+                ArtworkKind.BACK: "Back",
+                ArtworkKind.ARTIST: "Artist",
+                ArtworkKind.LOGO: "Logo",
+                ArtworkKind.OTHER: "Other",
+            }[artwork_kind]
+            counts[label] = counts.get(label, 0) + 1
+            key = (
+                f"Cover Art ({label})"
+                if counts[label] == 1
+                else f"Cover Art ({label}) {counts[label]}"
+            )
             suffix = ".png" if image.mime == "image/png" else ".jpg"
-            tags["Cover Art (Front)"] = f"cover{suffix}".encode() + b"\x00" + image.data
+            tags[key] = f"cover{suffix}".encode() + b"\x00" + image.data
         report.written.append("artwork")
 
 
@@ -1397,18 +1593,39 @@ def _write_asf(
         elif policy.remove_missing:
             _delete_tag(tags, key)
 
+    def add_multi(key: str, values: list[str], field: str) -> None:
+        if values:
+            tags[key] = list(values)
+            report.written.append(field)
+        elif policy.remove_missing:
+            _delete_tag(tags, key)
+
     artists = metadata.artists or ([metadata.artist] if metadata.artist else [])
     add("Title", metadata.title, "title")
-    add("Author", _join(artists), "artists")
+    add("WM/TitleSort", metadata.title_sort, "title_sort")
+    add_multi("Author", artists, "artists")
+    add("WM/ArtistSort", metadata.artist_sort, "artist_sort")
     add("Copyright", metadata.copyright, "copyright")
     add("Description", metadata.comment, "comment")
+    add_multi("WM/Producer", metadata.producer, "producer")
+    add("WM/Grouping", metadata.grouping, "grouping")
     add(
         "WM/AlbumTitle", metadata.audio.album if metadata.audio else None, "audio.album"
+    )
+    add(
+        "WM/AlbumSort",
+        metadata.audio.album_sort if metadata.audio else None,
+        "audio.album_sort",
     )
     add(
         "WM/AlbumArtist",
         metadata.audio.album_artist if metadata.audio else None,
         "audio.album_artist",
+    )
+    add(
+        "WM/AlbumArtistSort",
+        metadata.audio.album_artist_sort if metadata.audio else None,
+        "audio.album_artist_sort",
     )
     add(
         "WM/TrackNumber",
@@ -1444,10 +1661,10 @@ def _write_asf(
     )
     add("MusicBrainz/Album Status", metadata.release_status, "release_status")
     add("MusicBrainz/Album Type", metadata.release_type, "release_type")
-    add("WM/Genre", _join(metadata.genre), "genre")
-    add("WM/Composer", _join(metadata.composer), "composer")
-    add("WM/Conductor", _join(metadata.conductor), "conductor")
-    add("WM/Writer", _join(metadata.lyricist), "lyricist")
+    add_multi("WM/Genre", metadata.genre, "genre")
+    add_multi("WM/Composer", metadata.composer, "composer")
+    add_multi("WM/Conductor", metadata.conductor, "conductor")
+    add_multi("WM/Writer", metadata.lyricist, "lyricist")
     add("WM/Lyrics", metadata.lyrics.text if metadata.lyrics else None, "lyrics")
     add("WM/Publisher", metadata.audio.label if metadata.audio else None, "audio.label")
     add("WM/ISRC", metadata.audio.isrc if metadata.audio else None, "audio.isrc")
@@ -1458,33 +1675,87 @@ def _write_asf(
         else None,
         "audio.bpm",
     )
-    if metadata.audio and metadata.audio.rating is not None:
-        add("WM/SharedUserRating", str(metadata.audio.rating * 20), "audio.rating")
+    add(
+        "WM/SharedUserRating",
+        str(metadata.audio.rating * 20)
+        if metadata.audio and metadata.audio.rating is not None
+        else None,
+        "audio.rating",
+    )
+    add(
+        "WM/InitialKey",
+        metadata.audio.key if metadata.audio else None,
+        "audio.key",
+    )
+    add(
+        "WM/MovementName",
+        metadata.audio.movement_name if metadata.audio else None,
+        "audio.movement_name",
+    )
+    add(
+        "WM/MovementNumber",
+        str(metadata.audio.movement_number)
+        if metadata.audio and metadata.audio.movement_number is not None
+        else None,
+        "audio.movement_number",
+    )
+    add(
+        "WM/MovementTotal",
+        str(metadata.audio.movement_total)
+        if metadata.audio and metadata.audio.movement_total is not None
+        else None,
+        "audio.movement_total",
+    )
     add("WM/Language", metadata.language, "language")
-    if metadata.audio and metadata.audio.compilation is not None:
+    add(
+        "WM/IsCompilation",
+        "1"
+        if metadata.audio and metadata.audio.compilation
+        else "0"
+        if metadata.audio and metadata.audio.compilation is not None
+        else None,
+        "audio.compilation",
+    )
+    if metadata.audio:
+        for name, key in _RG_VORBIS_KEYS.items():
+            value = metadata.audio.replaygain.get(name)
+            add(
+                key,
+                f"{value:.2f} dB" if value is not None else None,
+                f"audio.replaygain.{name}",
+            )
+    video = metadata.video
+    if video is not None:
+        add("WM/Show", video.show, "video.show")
         add(
-            "WM/IsCompilation",
-            "1" if metadata.audio.compilation else "0",
-            "audio.compilation",
+            "WM/SeasonNumber",
+            str(video.season) if video.season is not None else None,
+            "video.season",
         )
-    if metadata.video is not None:
-        add("WM/Director", _join(metadata.video.director), "video.director")
-        add("WM/Description", metadata.video.synopsis, "video.synopsis")
+        add(
+            "WM/EpisodeNumber",
+            str(video.episode) if video.episode is not None else None,
+            "video.episode",
+        )
+        add("WM/EpisodeID", video.episode_id, "video.episode_id")
+        add("WM/Network", video.network, "video.network")
+        add_multi("WM/Director", video.director, "video.director")
+        add_multi("WM/Screenwriter", video.writer, "video.writer")
+        add("WM/Description", video.synopsis, "video.synopsis")
+        add("WM/ContentRating", video.rating, "video.rating")
+        add_multi("WM/Keywords", video.keywords, "video.keywords")
+        add("WM/Location", video.location, "video.location")
     for name, key in _ASF_MB_KEYS.items():
         add(key, metadata.musicbrainz_ids.get(name), f"musicbrainz_ids.{name}")
     if policy.write_extra:
         for key, values in _extra_items(metadata):
-            add(key, "; ".join(values), f"extra.{key}")
-            if len(values) > 1:
-                report.coerced.append(
-                    (f"extra.{key}", "joined multiple values with '; '")
-                )
+            add_multi(key, values, f"extra.{key}")
 
     if _artwork(metadata) or policy.remove_missing or policy.remove_artwork:
         _delete_tag(tags, "WM/Picture")
-        image = next(iter(_artwork(metadata)), None)
-        if image is not None:
-            tags["WM/Picture"] = _asf_picture_bytes(image)
+        images = list(_artwork(metadata))
+        if images:
+            tags["WM/Picture"] = [_asf_picture_bytes(image) for image in images]
         report.written.append("artwork")
 
 
@@ -1576,16 +1847,35 @@ def _verify(
     mismatches: list[str] = []
     for field in report.written:
         if field == "artwork":
-            if _artwork_signature(
+            if detected.container is ContainerFormat.MP4:
+                expected_art = sorted(
+                    (item.mime, item.data) for item in getattr(expected, "artwork", ())
+                )
+                actual_art = sorted((item.mime, item.data) for item in result.artwork)
+                if expected_art != actual_art:
+                    mismatches.append("artwork")
+            elif _artwork_signature(
                 getattr(expected, "artwork", ())
             ) != _artwork_signature(result.artwork):
                 mismatches.append("artwork")
             continue
         expected_value = _field_value(expected, field)
         actual_value = _field_value(actual, field)
+        if field.startswith("extra."):
+            key = field[len("extra.") :]
+            expected_value = _extra_map_value(expected.extra, key)
+            actual_value = _extra_map_value(actual.extra, key)
         if field == "lyrics" or field.endswith(".lyrics"):
             expected_value = expected_value.text if expected_value else None
             actual_value = actual_value.text if actual_value else None
+        if (
+            field.startswith("extra.")
+            and isinstance(expected_value, list)
+            and isinstance(actual_value, list)
+            and len(actual_value) == 1
+            and "; ".join(expected_value) == actual_value[0]
+        ):
+            continue
         if expected_value != actual_value:
             mismatches.append(f"{field}: {expected_value!r} != {actual_value!r}")
     if mismatches:
@@ -1626,6 +1916,45 @@ def _field_value(metadata: MediaMetadata, field: str) -> Any:
         else:
             target = getattr(target, part)
     return target
+
+
+def _extra_map_value(extra: Any, key: str) -> Any:
+    if not isinstance(extra, dict):
+        return None
+    value = extra.get(key)
+    if value is not None:
+        return value
+    lower = key.lower()
+    for name, candidate in extra.items():
+        if str(name).lower() == lower:
+            return candidate
+    return None
+
+
+def _unsupported_fields(
+    metadata: MediaMetadata, container: ContainerFormat
+) -> list[tuple[str, str]]:
+    if container in {
+        ContainerFormat.MP4,
+        ContainerFormat.OGG,
+        ContainerFormat.ASF,
+    }:
+        return []
+    video = metadata.video
+    if video is None:
+        return []
+    reason = "container does not support video metadata"
+    result: list[tuple[str, str]] = []
+    for name in ("show", "episode_id", "network", "synopsis", "rating", "location"):
+        if getattr(video, name):
+            result.append((f"video.{name}", reason))
+    for name in ("season", "episode"):
+        if getattr(video, name) is not None:
+            result.append((f"video.{name}", reason))
+    for name in ("director", "writer", "keywords"):
+        if getattr(video, name):
+            result.append((f"video.{name}", reason))
+    return result
 
 
 def _artwork(metadata: MediaMetadata) -> Iterable[Artwork]:

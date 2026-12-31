@@ -240,15 +240,27 @@ class FfmpegBackend:
             report.warnings.append("ffmpeg backend cannot delete metadata fields")
 
         if policy.on_unsupported is UnsupportedPolicy.ERROR and report.skipped:
+            for artwork_path in artwork_files:
+                artwork_path.unlink(missing_ok=True)
             field, _reason = report.skipped[0]
             raise UnsupportedFieldError(field, detected.container.value)
 
-        before = path.stat().st_size
-        descriptor, temp_name = tempfile.mkstemp(
-            prefix=f".{path.name}.",
-            suffix=path.suffix,
-            dir=path.parent,
-        )
+        try:
+            before = path.stat().st_size
+        except OSError as exc:
+            for artwork_path in artwork_files:
+                artwork_path.unlink(missing_ok=True)
+            raise MetadataWriteError(str(path), str(exc)) from exc
+        try:
+            descriptor, temp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.",
+                suffix=path.suffix,
+                dir=path.parent,
+            )
+        except OSError as exc:
+            for artwork_path in artwork_files:
+                artwork_path.unlink(missing_ok=True)
+            raise MetadataWriteError(str(path), str(exc)) from exc
         os.close(descriptor)
         temp_path = Path(temp_name)
         try:
@@ -461,9 +473,12 @@ class FfmpegBackend:
                 completed.stderr.strip() or "ffprobe failed",
             )
         try:
-            return json.loads(completed.stdout)
+            parsed: object = json.loads(completed.stdout)
         except json.JSONDecodeError as exc:
             raise MetadataReadError(str(path), "invalid ffprobe JSON") from exc
+        if not isinstance(parsed, dict):
+            raise MetadataReadError(str(path), "invalid ffprobe JSON")
+        return parsed
 
     @staticmethod
     def _apply_tags(tags: dict[str, str], metadata: MediaMetadata) -> None:
@@ -554,7 +569,7 @@ class FfmpegBackend:
             video.director = _semicolon_values(tags, "director")
             video.writer = _semicolon_values(tags, "writer", "screenplay_by")
             video.synopsis = first("synopsis", "summary", "description")
-            video.rating = first("rating", "law_rating")
+            video.rating = first("law_rating", "rating")
             video.keywords = _split_list(first("keywords"))
             video.location = first("location")
 
@@ -773,7 +788,7 @@ class FfmpegBackend:
             add("director", _join(video.director), "video.director")
             add("writer", _join(video.writer), "video.writer")
             add("synopsis", video.synopsis, "video.synopsis")
-            add("rating", video.rating, "video.rating")
+            add("law_rating", video.rating, "video.rating")
             add("keywords", _join(video.keywords), "video.keywords")
             add("location", video.location, "video.location")
 
@@ -784,6 +799,10 @@ class FfmpegBackend:
             for key, values in metadata.extra.items():
                 if values and key.lower() not in _SKIP_EXTRA:
                     add(key, "; ".join(values), f"extra.{key}")
+                    if len(values) > 1:
+                        report.coerced.append(
+                            (f"extra.{key}", "joined multiple values with '; '")
+                        )
 
         return args
 
@@ -808,6 +827,10 @@ class FfmpegBackend:
                 continue
             expected_value = _field_value(expected, field)
             actual_value = _field_value(actual, field)
+            if field.startswith("extra."):
+                key = field[len("extra.") :]
+                expected_value = _extra_map_value(expected.extra, key)
+                actual_value = _extra_map_value(actual.extra, key)
             if field == "lyrics" or field.endswith(".lyrics"):
                 expected_value = expected_value.text if expected_value else None
                 actual_value = actual_value.text if actual_value else None
@@ -900,6 +923,19 @@ def _field_value(metadata: MediaMetadata, field: str) -> Any:
         else:
             target = getattr(target, part)
     return target
+
+
+def _extra_map_value(extra: Any, key: str) -> Any:
+    if not isinstance(extra, dict):
+        return None
+    value = extra.get(key)
+    if value is not None:
+        return value
+    lower = key.lower()
+    for name, candidate in extra.items():
+        if str(name).lower() == lower:
+            return candidate
+    return None
 
 
 def _fsync_file(path: Path) -> None:

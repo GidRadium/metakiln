@@ -32,6 +32,7 @@ from ..capabilities import (
 from ..formats import ContainerFormat, DetectedFormat, TagSystem
 from ..model import (
     Artwork,
+    ArtworkKind,
     AudioMetadata,
     Lyrics,
     MediaMetadata,
@@ -173,6 +174,7 @@ class MutagenBackend:
                 TagSystem.VORBIS_COMMENT,
                 TagSystem.APEV2,
                 TagSystem.MP4_ILST,
+                TagSystem.ASF,
             },
             artwork=True,
             writable=container in WRITABLE_CONTAINERS,
@@ -346,6 +348,8 @@ class MutagenBackend:
                 "producer",
             }:
                 _apply_txxx(metadata, audio, key, values)
+            elif key == "movementtotal":
+                continue
             else:
                 metadata.extra.setdefault(desc or key, []).extend(values)
 
@@ -484,6 +488,34 @@ class MutagenBackend:
             mime = cover_mimes[index] if index < len(cover_mimes) else "image/jpeg"
             artwork.append(Artwork(data=data, mime=mime))
 
+        video = metadata.video
+        if video is not None:
+            video.show = text("show")
+            video.season = parse_int(text("season"))
+            video.episode = parse_int(text("episode"))
+            video.episode_id = text("episode_id")
+            video.network = text("network")
+            video.director = texts("director")
+            video.writer = texts("writer")
+            video.synopsis = text("synopsis")
+            video.rating = text("content_rating") or text("contentrating")
+            video.keywords = texts("keywords")
+            video.location = text("location")
+
+        video_keys = {
+            "show",
+            "season",
+            "episode",
+            "episode_id",
+            "network",
+            "director",
+            "writer",
+            "synopsis",
+            "content_rating",
+            "contentrating",
+            "keywords",
+            "location",
+        }
         known = {
             "title",
             "titlesort",
@@ -492,6 +524,11 @@ class MutagenBackend:
             "artistsort",
             "date",
             "year",
+            "mood",
+            "originaldate",
+            "original_date",
+            "releasedate",
+            "release_date",
             "genre",
             "comment",
             "composer",
@@ -538,6 +575,7 @@ class MutagenBackend:
             *_MB_VORBIS,
             *_RG_VORBIS,
         }
+        known.update(video_keys if video is not None else set())
         for key, values in items.items():
             if key not in known:
                 metadata.extra[key] = split_values(values)
@@ -595,6 +633,9 @@ class MutagenBackend:
             audio.movement_number = parse_int(_mp4_first(tags, "©mvi"))
             audio.movement_total = parse_int(_mp4_first(tags, "©mvc"))
             audio.rating = parse_int(_mp4_freeform_text(tags, "RATING"))
+            audio.key = _mp4_freeform_text(tags, "KEY") or _mp4_freeform_text(
+                tags, "INITIALKEY"
+            )
 
         video = metadata.video
         if video is not None:
@@ -607,6 +648,10 @@ class MutagenBackend:
             video.keywords = _mp4_texts(tags, "keyw")
             video.director = _mp4_freeform_texts(tags, "DIRECTOR")
             video.writer = _mp4_texts(tags, "©wrt")
+            video.rating = _mp4_freeform_text(tags, "CONTENT_RATING")
+            video.location = _mp4_freeform_text(tags, "LOCATION") or _mp4_text(
+                tags, "©xyz"
+            )
             if audio is not None:
                 audio.album = audio.album or _mp4_text(tags, "©alb")
 
@@ -644,6 +689,18 @@ class MutagenBackend:
                 metadata.conductor.extend(values)
             elif lower == "lyricist":
                 metadata.lyricist.extend(values)
+            elif lower in {"key", "initialkey"}:
+                if audio is not None:
+                    audio.key = values[0]
+            elif lower == "location":
+                if video is not None:
+                    video.location = values[0]
+            elif lower in {"content_rating", "tv_rating"}:
+                if video is not None:
+                    video.rating = values[0]
+            elif lower == "writer":
+                if video is not None:
+                    video.writer = values
             elif lower == "subtitle":
                 metadata.subtitle = values[0] if values else None
             elif lower == "media":
@@ -658,6 +715,14 @@ class MutagenBackend:
                 metadata.producer.extend(values)
             elif lower in {"isrc", "label", "language"}:
                 _apply_freeform(metadata, audio, lower, values)
+            elif lower in {
+                "originaldate",
+                "releasedate",
+                "mood",
+                "director",
+                "rating",
+            }:
+                continue
             else:
                 metadata.extra.setdefault(name, []).extend(values)
 
@@ -679,24 +744,29 @@ class MutagenBackend:
     @staticmethod
     def _read_ape(tags: APEv2, metadata: MediaMetadata, artwork: list[Artwork]) -> None:
         items = {str(key).lower(): value for key, value in tags.items()}
+        original_keys = {str(key).lower(): str(key) for key, _value in tags.items()}
 
         audio = metadata.audio
         if audio is None:
             audio = AudioMetadata()
             metadata.audio = audio
 
-        def text(key: str) -> str | None:
+        def raw_text(key: str) -> str | None:
             value = items.get(key)
             if value is None:
                 return None
             raw = getattr(value, "value", value)
             if isinstance(raw, bytes):
                 return None
-            return clean_text(str(raw))
+            return str(raw)
+
+        def text(key: str) -> str | None:
+            raw = raw_text(key)
+            return first_text(raw) if raw is not None else None
 
         def texts(key: str) -> list[str]:
-            value = text(key)
-            return split_values(value) if value else []
+            raw = raw_text(key)
+            return split_values(raw) if raw is not None else []
 
         metadata.title = text("title")
         metadata.artist = text("artist")
@@ -745,6 +815,13 @@ class MutagenBackend:
             text("movement total") or text("movementtotal")
         )
         audio.rating = parse_int(text("rating"))
+        metadata.producer = texts("producer")
+        metadata.grouping = text("grouping")
+
+        for key, name in _RG_VORBIS.items():
+            value = parse_gain(text(key))
+            if value is not None:
+                audio.replaygain[name] = value
 
         for key, value in items.items():
             if key.startswith("musicbrainz"):
@@ -756,18 +833,25 @@ class MutagenBackend:
                             metadata.musicbrainz_ids[name] = str(raw)
                         break
 
-        cover = items.get("cover art (front)")
-        if cover is not None:
+        for key, cover in items.items():
+            if not key.startswith("cover art ("):
+                continue
             raw = getattr(cover, "value", cover)
             if isinstance(raw, bytes) and b"\x00" in raw:
                 filename, data = raw.split(b"\x00", 1)
                 if data:
                     mime, _ = mimetypes.guess_type(filename.decode("utf-8", "replace"))
+                    kind_text = key[len("cover art (") :].split(")", 1)[0].strip()
+                    kind_text = kind_text.rstrip("0123456789 ").strip()
+                    try:
+                        kind = ArtworkKind(kind_text)
+                    except ValueError:
+                        kind = ArtworkKind.OTHER
                     artwork.append(
                         Artwork(
                             data=data,
                             mime=mime or "image/jpeg",
-                            kind="front",
+                            kind=kind,
                         )
                     )
 
@@ -775,9 +859,16 @@ class MutagenBackend:
             "title",
             "artist",
             "titlesort",
+            "title sort",
             "artistsort",
+            "artist sort",
             "year",
             "date",
+            "mood",
+            "original date",
+            "originaldate",
+            "release date",
+            "releasedate",
             "genre",
             "comment",
             "composer",
@@ -794,9 +885,11 @@ class MutagenBackend:
             "releasetype",
             "album",
             "albumsort",
+            "album sort",
             "album artist",
             "albumartist",
             "albumartistsort",
+            "album artist sort",
             "track",
             "disc",
             "compilation",
@@ -811,14 +904,17 @@ class MutagenBackend:
             "movement total",
             "movementtotal",
             "rating",
-            "cover art (front)",
+            "producer",
+            "grouping",
         }
         for key, value in items.items():
-            if key in known or key.startswith(("musicbrainz", "replaygain")):
+            if key in known or key.startswith(
+                ("musicbrainz", "replaygain", "cover art (")
+            ):
                 continue
             raw = getattr(value, "value", value)
             if not isinstance(raw, bytes):
-                metadata.extra[key] = split_values(str(raw))
+                metadata.extra[original_keys[key]] = split_values(str(raw))
 
     # ------------------------------------------------------------------
     # ASF (WMA/WMV)
@@ -850,11 +946,11 @@ class MutagenBackend:
             metadata.audio = audio
 
         metadata.title = text("title")
-        metadata.artist = text("author")
-        metadata.artists = [metadata.artist] if metadata.artist else []
+        metadata.artists = values("author")
+        metadata.artist = metadata.artists[0] if metadata.artists else None
         metadata.date = parse_partial_date(text("wm/year"))
         metadata.original_date = parse_partial_date(text("wm/originalreleaseyear"))
-        metadata.release_date = parse_partial_date(text("wm/originalreleasedate"))
+        metadata.release_date = parse_partial_date(text("wm/releasedate"))
         metadata.mood = text("wm/mood")
         metadata.work = text("wm/contentgroupdescription")
         metadata.subtitle = text("wm/subtitle")
@@ -867,14 +963,20 @@ class MutagenBackend:
         metadata.composer = values("wm/composer")
         metadata.lyricist = values("wm/writer")
         metadata.conductor = values("wm/conductor")
+        metadata.producer = values("wm/producer")
         lyrics_text = text("wm/lyrics")
         if lyrics_text is not None:
             metadata.lyrics = Lyrics(text=lyrics_text, language=text("wm/language"))
         metadata.copyright = text("copyright")
         metadata.language = text("wm/language")
+        metadata.grouping = text("wm/grouping")
+        metadata.title_sort = text("wm/titlesort")
+        metadata.artist_sort = text("wm/artistsort")
 
         audio.album = text("wm/albumtitle")
+        audio.album_sort = text("wm/albumsort")
         audio.album_artist = text("wm/albumartist")
+        audio.album_artist_sort = text("wm/albumartistsort")
         audio.track_number, audio.track_total = parse_number_pair(
             text("wm/tracknumber")
         )
@@ -883,9 +985,17 @@ class MutagenBackend:
         audio.label = text("wm/publisher")
         audio.isrc = text("wm/isrc")
         audio.bpm = parse_int(text("wm/beatsperminute"))
+        audio.key = text("wm/initialkey")
+        audio.movement_name = text("wm/movementname")
+        audio.movement_number = parse_int(text("wm/movementnumber"))
+        audio.movement_total = parse_int(text("wm/movementtotal"))
         shared_rating = parse_int(text("wm/shareduserrating"))
         if shared_rating is not None:
             audio.rating = round(shared_rating / 20)
+        for key, name in _RG_VORBIS.items():
+            value = parse_gain(text(key))
+            if value is not None:
+                audio.replaygain[name] = value
 
         for key, value in items.items():
             if not key.startswith("musicbrainz/"):
@@ -897,9 +1007,17 @@ class MutagenBackend:
 
         video = metadata.video
         if video is not None:
+            video.show = text("wm/show")
+            video.season = parse_int(text("wm/seasonnumber"))
+            video.episode = parse_int(text("wm/episodenumber"))
+            video.episode_id = text("wm/episodeid")
+            video.network = text("wm/network")
             video.director = values("wm/director")
-            video.writer = values("wm/writer")
+            video.writer = values("wm/screenwriter") or values("wm/writer")
             video.synopsis = text("wm/description")
+            video.rating = text("wm/contentrating")
+            video.keywords = values("wm/keywords")
+            video.location = text("wm/location")
 
         asf_picture = items.get("wm/picture")
         if asf_picture:
@@ -909,6 +1027,72 @@ class MutagenBackend:
                     picture = _parse_asf_picture(raw)
                     if picture is not None:
                         artwork.append(picture)
+
+        known = {
+            "title",
+            "author",
+            "copyright",
+            "description",
+            "wm/year",
+            "wm/originalreleaseyear",
+            "wm/releasedate",
+            "wm/mood",
+            "wm/contentgroupdescription",
+            "wm/subtitle",
+            "wm/media",
+            "musicbrainz/album release country",
+            "musicbrainz/album status",
+            "musicbrainz/album type",
+            "wm/genre",
+            "wm/composer",
+            "wm/writer",
+            "wm/conductor",
+            "wm/producer",
+            "wm/lyrics",
+            "wm/language",
+            "wm/grouping",
+            "wm/titlesort",
+            "wm/artistsort",
+            "wm/albumtitle",
+            "wm/albumsort",
+            "wm/albumartist",
+            "wm/albumartistsort",
+            "wm/tracknumber",
+            "wm/partofset",
+            "wm/iscompilation",
+            "wm/publisher",
+            "wm/isrc",
+            "wm/beatsperminute",
+            "wm/initialkey",
+            "wm/movementname",
+            "wm/movementnumber",
+            "wm/movementtotal",
+            "wm/shareduserrating",
+            "wm/show",
+            "wm/seasonnumber",
+            "wm/episodenumber",
+            "wm/episodeid",
+            "wm/network",
+            "wm/director",
+            "wm/screenwriter",
+            "wm/contentrating",
+            "wm/keywords",
+            "wm/location",
+            "wm/picture",
+            *_RG_VORBIS,
+        }
+        for key, value in items.items():
+            if key in known or key.startswith("musicbrainz/"):
+                continue
+            if key in {"wm/encodingsettings", "wm/encodedby", "wm/toolname"}:
+                continue
+            original = str(
+                next(
+                    (k for k, _v in tags.items() if str(k).lower() == key),
+                    key,
+                )
+            )
+            metadata.extra[original] = values(key)
 
 
 # ----------------------------------------------------------------------

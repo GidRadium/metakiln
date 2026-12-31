@@ -31,7 +31,8 @@ MetaKiln (переписывание TrackForge, старая версия ле�
    - `src/metakiln/metadata/`: нормализованная модель (`MediaMetadata`, `AudioMetadata`, `VideoMetadata`, `Artwork`, `PartialDate`, `Lyrics`), определение контейнеров по magic bytes (`formats.py`), нормализация значений, `Capabilities`/`WritePolicy`/`WriteReport`, `MediaFile` как фасад чтения/записи, `probe_streams` через ffprobe, пакетное сканирование (`batch.py`);
    - бэкенды: `mutagen` (чтение/запись аудиоконтейнеров) и `ffmpeg` (Matroska/AVI/FLV/MPEG-TS/PS и обложки);
    - добавлена зависимость `mutagen>=1.47`; ошибки переименованы под MetaKiln (`MetaKilnError` — базовый класс);
-   - 166 тестов (`tests/metadata/`, без CLI-теста старого проекта), всего 202 теста — всё зелёное; `ruff`, `basedpyright` — чисто.
+   - 184 теста (`tests/metadata/`, без CLI-теста старого проекта), всего 220 тестов — всё зелёное; `ruff`, `basedpyright` — чисто.
+   - после аудита исправлены round-trip мультизначений и полей в MP4/APE/ASF/Vorbis/ffmpeg, коллизия audio/video rating, `remove_missing`, очистка legacy-алиасов тегов и репорт `skipped`/`coerced`.
 
 ## Текущее состояние
 
