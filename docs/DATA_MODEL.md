@@ -8,7 +8,7 @@
 - коллекции — кортежи (`tuple`) и `Mapping`, без разделяемых мутабельных списков;
 - перечисления — `StrEnum`, чтобы значения можно было сериализовать как строки;
 - проверка инвариантов происходит при разборе на границе модуля, а не в каждом дата-классе;
-- секреты и чувствительные поля (куки, заголовки, токены, прямые stream URL) в эти модели не попадают.
+- секреты и чувствительные поля (куки, заголовки, токены, прямые stream URL) в эти модели не попадают; URL кандидата превью в `Thumbnail.url` допустим как публичная ссылка-кандидат для `fetch_thumbnail`, но не должен содержать секретный токен;
 - свободные словари `extras`/`details`/`payload` — только необязательные небольшие несекретные сведения в JSON-совместимых типах (примитивы, кортежи/списки, словари со строковыми ключами); ядро не принимает по ним решений и не заменяет ими явные поля модели; сырые ответы источников, произвольные объекты, `bytes`, `Path` и секреты туда не кладут.
 
 ```python
@@ -307,7 +307,6 @@ class SubtitleTrack:
     name: str | None = None
     mime: str | None = None
     is_automatic: bool = False
-    url: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +393,7 @@ class DownloadRequest:
     # Снимок результата inspect: если передан, download не выполняет
     # полную повторную разведку источника (загрузчик всё равно получает
     # свежие данные для скачивания конкретного элемента/варианта).
+    # request.url при этом должен совпадать с source_info.url (канонический URL).
     source_info: SourceInfo | None = None
 ```
 
@@ -416,6 +416,7 @@ class DownloadFailure:
     retryable: bool = False
     variant_id: str | None = None
     code: str = "download_failed"
+    hint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
