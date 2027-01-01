@@ -9,6 +9,7 @@
 - перечисления — `StrEnum`, чтобы значения можно было сериализовать как строки;
 - проверка инвариантов происходит при разборе на границе модуля, а не в каждом дата-классе;
 - секреты и чувствительные поля (куки, заголовки, токены, прямые stream URL) в эти модели не попадают.
+- свободные словари `extras`/`details`/`payload` — только необязательные небольшие несекретные сведения в JSON-совместимых типах (примитивы, кортежи/списки, словари со строковыми ключами); ядро не принимает по ним решений и не заменяет ими явные поля модели; сырые ответы источников, произвольные объекты, `bytes`, `Path` и секреты туда не кладут.
 
 ```python
 from __future__ import annotations
@@ -244,6 +245,15 @@ class SearchResult:
 
 ```python
 @dataclass(frozen=True, slots=True)
+class ThumbnailAsset:
+    """Содержимое превью, полученное через acquire."""
+    data: bytes
+    mime: str
+    width: int | None = None
+    height: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class StreamInfo:
     """Один поток внутри варианта скачивания."""
     role: StreamRole
@@ -322,6 +332,7 @@ class MediaItem:
     resolution: ResolutionState = ResolutionState.FULL
     position: int | None = None
     group_id: str | None = None
+    warnings: tuple[str, ...] = ()
     extras: Mapping[str, object] = field(default_factory=dict)
 
 
@@ -380,6 +391,10 @@ class ItemSelection:
 class DownloadRequest:
     url: str
     selections: tuple[ItemSelection, ...]
+    # Снимок результата inspect: если передан, download не выполняет
+    # полную повторную разведку источника (загрузчик всё равно получает
+    # свежие данные для скачивания конкретного элемента/варианта).
+    source_info: SourceInfo | None = None
 ```
 
 ### 4.3. Результат скачивания
@@ -399,6 +414,8 @@ class DownloadFailure:
     item_id: str
     message: str
     retryable: bool = False
+    variant_id: str | None = None
+    code: str = "download_failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,6 +478,7 @@ class AnalyzerReport:
 class AnalyzeRequest:
     path: Path
     source_info: SourceInfo | None = None
+    item_id: str | None = None
     existing: MediaMetadata | None = None
     context_url: str | None = None
     context_query: str | None = None
@@ -618,6 +636,7 @@ UserInput
 
 - `SearchCandidate` после выбора превращается в ссылку для `acquire`.
 - `SourceInfo` и `DownloadResult` передают `merge` сведения источника и файлы.
+- `SourceInfo` из `inspect` может быть передан в `DownloadRequest.source_info`, чтобы `download` не разведывал источник повторно; идентификаторы элементов/вариантов при этом берутся из этого снимка.
 - `AnalysisResult` содержит только кандидатов и производные материалы; выбор делает `merge`.
 - `MergeResult` — единственный источник итоговых метаданных и логического названия для `write`.
 - Для коллекции итоговый поток повторяется по выбранным элементам; общие источники и ошибки остаются в `SourceInfo` и результатах шагов.
